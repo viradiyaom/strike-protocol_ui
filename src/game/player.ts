@@ -4,6 +4,7 @@ import { WEAPONS, type WeaponDef } from './weapons';
 import type { Combatant } from './bots';
 import type { Input } from './input';
 import type { PhysicsWorld } from './physics';
+import { START_MONEY } from './economy';
 
 const RADIUS = 0.35;
 const HEIGHT = 1.8;
@@ -11,6 +12,7 @@ const CROUCH_HEIGHT = 1.3;
 const EYE_RATIO = 0.9;
 const GRAVITY = 22;
 const JUMP_V = 7.5;
+const TERMINAL_V = 40;
 
 export interface WeaponState {
   def: WeaponDef;
@@ -33,7 +35,7 @@ export class Player implements Combatant {
   grounded = true;
 
   hp = 100;
-  money = 800;
+  money = START_MONEY;
   kills = 0;
   deaths = 0;
   headshots = 0;
@@ -68,9 +70,12 @@ export class Player implements Combatant {
     this.pitch = 0;
     this.hp = 100;
     this.scoped = false;
+    this.crouched = false;
+    this.grounded = true;
     this.reloadTimer = 0;
     this.fireCooldown = 0;
     this.shotIndex = 0;
+    this.sprayReset = 0;
     // refill all held weapons
     for (const s of ['primary', 'secondary'] as const) {
       const w = this.slots[s];
@@ -94,8 +99,12 @@ export class Player implements Combatant {
     if (existing && existing.def.id === id) return false; // already own
     this.money -= def.price;
     this.slots[def.slot] = { def, mag: def.magSize, reserve: def.reserve };
+    if (def.slot !== this.currentSlot) this.lastSlot = this.currentSlot;
     this.currentSlot = def.slot;
     this.reloadTimer = 0;
+    this.scoped = false;
+    this.shotIndex = 0;
+    this.fireCooldown = Math.max(this.fireCooldown, 0.25); // draw time
     return true;
   }
 
@@ -158,7 +167,13 @@ export class Player implements Combatant {
   }
 
   updateMovement(dt: number, input: Input, physics: PhysicsWorld, frozen: boolean) {
-    this.crouched = input.crouch && this.alive;
+    const wantCrouch = input.crouch && this.alive;
+    // don't stand up into a low ceiling / crate: stay crouched until there is room
+    if (!wantCrouch && this.crouched && physics.overlapsCapsule(this.pos, RADIUS, HEIGHT)) {
+      this.crouched = true;
+    } else {
+      this.crouched = wantCrouch;
+    }
     const w = this.current;
     let speed = w.def.moveSpeed;
     if (input.walk) speed *= 0.5;
@@ -196,7 +211,7 @@ export class Player implements Combatant {
         this.vel.z *= speed / hs;
       }
     }
-    this.vel.y -= GRAVITY * dt;
+    this.vel.y = Math.max(-TERMINAL_V, this.vel.y - GRAVITY * dt);
 
     this.pos.addScaledVector(this.vel, dt);
     const res = physics.collideCapsule(this.pos, RADIUS, this.height);

@@ -5,6 +5,7 @@ import { computeDamage } from './damage';
 import { findPath, nearestNode, type NavGraph } from './nav';
 import { siteAt } from './mapgrid';
 import type { PhysicsWorld } from './physics';
+import { START_MONEY } from './economy';
 
 export interface Combatant {
   id: string;
@@ -22,6 +23,8 @@ export interface BotContext {
   frozen: boolean;
   /** World point the current bomb carrier should head toward (bomb-defuse mode only). */
   bombSiteGoal: { x: number; z: number } | null;
+  /** Planted bomb position CT bots should defuse; null when no bomb is down. */
+  bombGoal?: { x: number; z: number } | null;
   enemiesOf(team: Team): Combatant[];
   /** Apply damage; source = shooter bot. Returns true if this shot killed. */
   dealDamage(target: Combatant, dmg: number, region: HitRegion, shooter: Bot): boolean;
@@ -33,6 +36,9 @@ export interface BotContext {
 }
 
 type BotState = 'move' | 'engage' | 'dead';
+
+/** Distance (m) at which a CT bot stands and defuses. Must be < Game's DEFUSE_RANGE. */
+export const BOT_DEFUSE_REACH = 1.2;
 
 const RADIUS = 0.35;
 const HEIGHT = 1.8;
@@ -50,13 +56,16 @@ export class Bot implements Combatant {
   pos = new THREE.Vector3();
   yaw = 0;
   hp = 100;
-  money = 800;
+  money = START_MONEY;
   kills = 0;
   deaths = 0;
   weapon: WeaponDef = WEAPONS.pistol;
   mag = WEAPONS.pistol.magSize;
   reloadTimer = 0;
   hasBomb = false;
+  /** True for the tick this CT bot is standing at the planted bomb ready to defuse (Game accumulates progress). */
+  defusing = false;
+  private lastBombGoal: { x: number; z: number } | null = null;
 
   group = new THREE.Group();
   private hitboxes: THREE.Mesh[] = [];
@@ -66,6 +75,7 @@ export class Bot implements Combatant {
   private target: Combatant | null = null;
   private lastSeen = new THREE.Vector3();
   private lostTimer = 0;
+  private hasSight = false;
   private reactTimer = 0;
   private visionTimer = Math.random() * 0.15;
   private cooldown = 0;
@@ -81,7 +91,7 @@ export class Bot implements Combatant {
   }
 
   get alive() { return this.state !== 'dead'; }
-  eyePos() { return tmpA.set(this.pos.x, this.pos.y + EYE, this.pos.z).clone(); }
+  eyePos() { return new THREE.Vector3(this.pos.x, this.pos.y + EYE, this.pos.z); }
   bodyPos() { return this.pos.clone().setY(this.pos.y + 1.1); }
   moveSpeed() { return this.state === 'engage' ? this.weapon.moveSpeed * 0.55 : this.weapon.moveSpeed * 0.85; }
 
@@ -142,7 +152,10 @@ export class Bot implements Combatant {
     this.hp = 100;
     this.state = 'move';
     this.target = null;
+    this.hasSight = false;
     this.path = [];
+    this.defusing = false;
+    this.lastBombGoal = null;
     this.reloadTimer = 0;
     this.mag = this.weapon.magSize;
     this.deathAnim = 0;
@@ -182,6 +195,8 @@ export class Bot implements Combatant {
 
   private die() {
     this.state = 'dead';
+    this.defusing = false;
+    this.weapon = WEAPONS.pistol; // guns are lost on death
     this.deaths += 1;
     this.deathAnim = 0.35;
   }
@@ -192,7 +207,7 @@ export class Bot implements Combatant {
         this.deathAnim -= dt;
         const t = 1 - Math.max(0, this.deathAnim) / 0.35;
         this.group.rotation.z = (Math.PI / 2) * t;
-        this.group.position.y = -0.55 * t * 0.6;
+        this.group.position.y = this.pos.y - 0.33 * t;
       }
       return;
     }
@@ -200,6 +215,7 @@ export class Bot implements Combatant {
     this.group.position.set(this.pos.x, this.pos.y, this.pos.z);
     this.group.rotation.set(0, -this.yaw, 0);
 
+    this.defusing = false;
     if (ctx.frozen) return;
 
     if (this.reloadTimer > 0) {
@@ -247,14 +263,16 @@ export class Bot implements Combatant {
       }
       this.lastSeen.copy(best.bodyPos());
       this.lostTimer = 0;
+      this.hasSight = true;
     } else if (this.state === 'engage') {
+      this.hasSight = false;
       this.lostTimer += 0.15;
-      if (this.lostTimer > 2.5 || !this.target || !this.target.alive) {
+      if (this.lostTimer > 1 || !this.target || !this.target.alive) {
         // hunt last seen position
         this.state = 'move';
         this.target = null;
-        const goal = nearestNode(ctx.nav, this.lastSeen.x, this.lastSeen.z);
-        const start = nearestNode(ctx.nav, this.pos.x, this.pos.z);
+        const goal = nearestNode(ctx.nav, this.lastSeen.x, this.lastSeen.z, this.lastSeen.y - 1.1);
+        const start = nearestNode(ctx.nav, this.pos.x, this.pos.z, this.pos.y);
         this.path = findPath(ctx.nav, start, goal);
         this.pathIdx = 0;
       }
@@ -268,7 +286,7 @@ export class Bot implements Combatant {
       this.target = null;
       return;
     }
-    const tpos = target.bodyPos();
+    const tpos = this.hasSight ? target.bodyPos() : this.lastSeen;
     const dist = tpos.distanceTo(this.bodyPos());
 
     // face target
@@ -294,6 +312,7 @@ export class Bot implements Combatant {
     if (this.weapon.id === 'knife' && dist > 1.8) step.addScaledVector(fwd, speed * dt);
     this.pos.add(step);
     ctx.physics.collideCapsule(this.pos, RADIUS, HEIGHT);
+    this.settleY(ctx);
 
     // fire control
     this.cooldown -= dt;
@@ -308,6 +327,8 @@ export class Bot implements Combatant {
     }
     const aimError = Math.abs(dy);
     if (aimError > 0.15 || this.cooldown > 0) return;
+    // never shoot without a clear line to the target right now (walls block bullets)
+    if (!this.hasSight || !this.clearShot(target, ctx)) return;
     if (this.weapon.id === 'knife' && dist > this.weapon.range) return;
 
     this.fireAt(target, dist, ctx);
@@ -319,6 +340,11 @@ export class Bot implements Combatant {
     } else {
       this.cooldown = 60 / this.weapon.fireRateRPM + 0.25 + Math.random() * 0.4;
     }
+  }
+
+  private clearShot(target: Combatant, ctx: BotContext): boolean {
+    const eye = this.eyePos();
+    return ctx.physics.hasLOS(eye, target.eyePos()) || ctx.physics.hasLOS(eye, target.bodyPos());
   }
 
   private fireAt(target: Combatant, dist: number, ctx: BotContext) {
@@ -343,14 +369,12 @@ export class Bot implements Combatant {
       const dmg = computeDamage(this.weapon, region, dist);
       const to = target.bodyPos();
       if (this.weapon.id !== 'knife') ctx.tracer(muzzle, to);
-      const dir = to.clone().sub(muzzle).normalize();
       const killed = ctx.dealDamage(target, dmg, region, this);
       if (killed) {
         this.kills += 1;
         this.state = 'move';
         this.target = null;
       }
-      void dir;
     } else if (this.weapon.id !== 'knife') {
       // trace the miss into the world for feedback
       const missTarget = targetEye.clone();
@@ -368,6 +392,15 @@ export class Bot implements Combatant {
   }
 
   private updateMove(dt: number, ctx: BotContext, speed: number) {
+    const bombGoal = ctx.bombGoal ?? null;
+    if (bombGoal !== this.lastBombGoal) {
+      this.lastBombGoal = bombGoal;
+      this.path = [];
+      this.pathIdx = 0;
+    }
+    if (this.team === 'CT' && bombGoal && !this.hasBomb) {
+      if (this.updateBombRush(dt, ctx, speed, bombGoal)) return;
+    }
     if (this.hasBomb && siteAt(this.pos.x, this.pos.z)) {
       // reached the plant site — hold position; Game.ts drives the plant timer
       this.footTimer -= dt;
@@ -378,18 +411,20 @@ export class Bot implements Combatant {
       let goal: number;
       if (this.hasBomb && ctx.bombSiteGoal) {
         goal = nearestNode(ctx.nav, ctx.bombSiteGoal.x, ctx.bombSiteGoal.z);
+      } else if (this.team === 'CT' && bombGoal) {
+        goal = nearestNode(ctx.nav, bombGoal.x, bombGoal.z);
       } else {
         // pick a new goal: bias toward enemy territory during combat
         const enemies = ctx.enemiesOf(this.team).filter((e) => e.alive);
         if (enemies.length > 0 && Math.random() < 0.6) {
           const e = enemies[Math.floor(Math.random() * enemies.length)];
           const p = e.bodyPos();
-          goal = nearestNode(ctx.nav, p.x + (Math.random() - 0.5) * 16, p.z + (Math.random() - 0.5) * 16);
+          goal = nearestNode(ctx.nav, p.x + (Math.random() - 0.5) * 16, p.z + (Math.random() - 0.5) * 16, p.y - 1.1);
         } else {
           goal = Math.floor(Math.random() * ctx.nav.nodes.length);
         }
       }
-      const start = nearestNode(ctx.nav, this.pos.x, this.pos.z);
+      const start = nearestNode(ctx.nav, this.pos.x, this.pos.z, this.pos.y);
       this.path = findPath(ctx.nav, start, goal);
       this.pathIdx = 0;
       if (this.path.length === 0) return;
@@ -412,7 +447,61 @@ export class Bot implements Combatant {
     this.pos.x += (dx / d) * speed * dt;
     this.pos.z += (dz / d) * speed * dt;
     ctx.physics.collideCapsule(this.pos, RADIUS, HEIGHT);
+    this.settleY(ctx);
 
+    this.footTimer -= dt;
+    if (this.footTimer <= 0) {
+      this.footTimer = 0.38;
+      ctx.onFootstep(this.pos);
+    }
+  }
+
+  /** CT bot heads for the planted bomb. Returns true if it handled movement this tick. */
+  private updateBombRush(dt: number, ctx: BotContext, speed: number, goal: { x: number; z: number }): boolean {
+    const dx = goal.x - this.pos.x;
+    const dz = goal.z - this.pos.z;
+    const d = Math.hypot(dx, dz);
+    if (d < BOT_DEFUSE_REACH) {
+      this.defusing = true;
+      this.footTimer -= dt;
+      return true;
+    }
+    if (this.path.length === 0 || this.pathIdx >= this.path.length) {
+      if (d < 5) {
+        this.stepToward(dx, dz, d, dt, speed, ctx);
+        return true;
+      }
+      const start = nearestNode(ctx.nav, this.pos.x, this.pos.z, this.pos.y);
+      this.path = findPath(ctx.nav, start, nearestNode(ctx.nav, goal.x, goal.z));
+      this.pathIdx = 0;
+      if (this.path.length === 0) return false;
+    }
+    return false; // normal path-following in updateMove
+  }
+
+  /** Follow the floor: ramps and upper storeys set the bot's height (no per-bot gravity needed). */
+  private settleY(ctx: BotContext) {
+    const g = ctx.physics.groundHeight(this.pos.x, this.pos.y, this.pos.z);
+    this.pos.y = g ?? 0;
+  }
+
+  /** Walk toward a point on whichever floor `y` names (used by tests and scripted movement). */
+  goTo(x: number, z: number, y: number, ctx: BotContext) {
+    const start = nearestNode(ctx.nav, this.pos.x, this.pos.z, this.pos.y);
+    this.path = findPath(ctx.nav, start, nearestNode(ctx.nav, x, z, y));
+    this.pathIdx = 0;
+  }
+
+  private stepToward(dx: number, dz: number, d: number, dt: number, speed: number, ctx: BotContext) {
+    const desiredYaw = Math.atan2(dx, -dz);
+    let dy = desiredYaw - this.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    this.yaw += THREE.MathUtils.clamp(dy, -8 * dt, 8 * dt);
+    this.pos.x += (dx / d) * speed * dt;
+    this.pos.z += (dz / d) * speed * dt;
+    ctx.physics.collideCapsule(this.pos, RADIUS, HEIGHT);
+    this.settleY(ctx);
     this.footTimer -= dt;
     if (this.footTimer <= 0) {
       this.footTimer = 0.38;

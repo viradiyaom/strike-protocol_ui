@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useStore } from '../state/store';
 
 function fmtTime(t: number): string {
@@ -53,19 +53,60 @@ function BombStatus({ hud }: { hud: ReturnType<typeof useStore.getState>['hud'] 
   );
 }
 
+/** The crosshair. Used in-game and as the live preview in settings. */
+export function Crosshair({ gap, color, size, dot, children }: { gap: number; color: string; size: number; dot: boolean; children?: ReactNode }) {
+  return (
+    <div className="crosshair" style={{ ['--gap' as string]: `${gap}px`, ['--ch-color' as string]: color }}>
+      <div className="ch-scale" style={{ transform: `scale(${size})` }}>
+        <i className="ch t" /><i className="ch b" /><i className="ch l" /><i className="ch r" />
+        {dot && <i className="ch-dot" />}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function FpsCounter() {
+  const [fps, setFps] = useState(0);
+  useEffect(() => {
+    let raf = 0;
+    let frames = 0;
+    let last = performance.now();
+    const loop = (t: number) => {
+      frames++;
+      if (t - last >= 500) {
+        setFps(Math.round((frames * 1000) / (t - last)));
+        frames = 0;
+        last = t;
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+  return <div className="fps-counter">{fps} FPS</div>;
+}
+
 export function Hud() {
   const hud = useStore((s) => s.hud);
   const banner = useStore((s) => s.roundBanner);
   const buyOpen = useStore((s) => s.buyOpen);
-  const hitmarkerAt = useStore((s) => s.hitmarkerAt);
+  const hitmarkerRaw = useStore((s) => s.hitmarkerAt);
   const headshotAt = useStore((s) => s.headshotAt);
-  const damagedAt = useStore((s) => s.damagedAt);
+  const settings = useStore((s) => s.settings);
+  const damagedAtRaw = useStore((s) => s.damagedAt);
+  // ignore hit/damage stamps from before this HUD mounted (stale from a previous match)
+  const born = useRef(performance.now());
+  const damagedAt = damagedAtRaw >= born.current ? damagedAtRaw : 0;
+  const hitmarkerAt = hitmarkerRaw >= born.current ? hitmarkerRaw : 0;
 
   const hpPct = Math.max(0, Math.min(100, hud.hp));
   const lowHp = hud.hp <= 30;
 
   return (
     <div className="hud">
+      {settings.showFps && <FpsCounter />}
+
       {/* damage flash */}
       {damagedAt > 0 && <div key={damagedAt} className="damage-flash" />}
 
@@ -80,14 +121,13 @@ export function Hud() {
 
       {/* crosshair */}
       {!hud.scoped && !hud.dead && (
-        <div className="crosshair" style={{ ['--gap' as string]: `${5 + Math.min(40, hud.spread * 400)}px` }}>
-          <i className="ch t" /><i className="ch b" /><i className="ch l" /><i className="ch r" />
+        <Crosshair gap={5 + Math.min(40, hud.spread * 400)} color={settings.crosshairColor} size={settings.crosshairSize} dot={settings.crosshairDot}>
           {hitmarkerAt > 0 && (
             <div key={hitmarkerAt} className={`hitmarker ${headshotAt === hitmarkerAt ? 'hs' : ''}`}>
               <i /><i /><i /><i />
             </div>
           )}
-        </div>
+        </Crosshair>
       )}
 
       {/* top center: score + timer */}

@@ -1,55 +1,181 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useStore } from '../state/store';
 import { BUYABLE, WEAPONS } from '../game/weapons';
+import { DEFAULT_MATCH } from '../game/round';
+import type { WeaponId } from '../game/types';
 import { getGame } from '../gameSingleton';
 import { audio } from '../game/audio';
+import { Icon, WeaponArt } from './art';
+import { shotsToKill, statRows, WEAPON_BLURB } from './loadout';
+
+const SLOT_LABEL = { primary: 'PRIMARY', secondary: 'SIDEARM', melee: 'MELEE' } as const;
 
 export function BuyMenu() {
   const hud = useStore((s) => s.hud);
+  const [selected, setSelected] = useState<WeaponId>(() => {
+    const { hud: h } = useStore.getState();
+    return BUYABLE.find((id) => !h.owned.includes(id) && WEAPONS[id].price <= h.money && WEAPONS[id].slot === 'primary') ?? BUYABLE[2];
+  });
+  const [flash, setFlash] = useState<{ id: WeaponId; spent: number; at: number } | null>(null);
+
+  const canBuy = (id: WeaponId) => !hud.owned.includes(id) && WEAPONS[id].price <= hud.money;
+
+  const buy = (id: WeaponId) => {
+    setSelected(id);
+    if (!canBuy(id)) return;
+    const price = WEAPONS[id].price;
+    if (getGame()?.buyWeapon(id)) setFlash({ id, spent: price, at: Date.now() });
+  };
+
+  useEffect(() => {
+    if (!flash) return;
+    const t = window.setTimeout(() => setFlash(null), 1400);
+    return () => window.clearTimeout(t);
+  }, [flash]);
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.code === 'Escape' || e.code === 'Enter') {
         e.preventDefault();
         getGame()?.closeBuyMenu();
+        return;
+      }
+      const digit = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'].indexOf(e.code);
+      if (digit >= 0 && BUYABLE[digit] && !e.repeat) {
+        e.preventDefault();
+        buy(BUYABLE[digit]);
+      } else if (e.code === 'ArrowDown' || e.code === 'ArrowUp') {
+        e.preventDefault();
+        setSelected((cur) => {
+          const i = BUYABLE.indexOf(cur) + (e.code === 'ArrowDown' ? 1 : -1);
+          return BUYABLE[(i + BUYABLE.length) % BUYABLE.length];
+        });
       }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, []);
+    // buy() closes over hud, so re-bind when money or loadout changes
+  }, [hud.money, hud.owned]);
+
+  const def = WEAPONS[selected];
+  const held = hud.owned.map((id) => WEAPONS[id]).find((w) => w.slot === def.slot && w.id !== def.id);
+  const rows = useMemo(() => statRows(def), [def]);
+  const heldRows = useMemo(() => (held ? statRows(held) : null), [held]);
+  const owned = hud.owned.includes(selected);
+  const short = def.price - hud.money;
+  const freezePct = Math.max(0, Math.min(1, hud.timer / DEFAULT_MATCH.buyTime));
+  const sections = (['secondary', 'primary'] as const).map((slot) => ({ slot, ids: BUYABLE.filter((id) => WEAPONS[id].slot === slot) }));
 
   return (
     <div className="overlay buy-overlay">
       <div className="panel buy-panel">
-        <header className="panel-head">
-          <h2>BUY EQUIPMENT</h2>
-          <span className="buy-money">$ {hud.money.toLocaleString()}</span>
+        <header className="buy-head">
+          <div className="buy-title">
+            <h2>BUY EQUIPMENT</h2>
+            <div className="freeze" aria-label={`Freeze time ${Math.ceil(hud.timer)} seconds`}>
+              <div className="freeze-track"><i style={{ transform: `scaleX(${freezePct})` }} /></div>
+              <span>{Math.ceil(hud.timer)}s</span>
+            </div>
+          </div>
+          <div className="buy-wallet">
+            <span className="wallet-label">FUNDS</span>
+            <span className="buy-money">$ {hud.money.toLocaleString()}</span>
+            {flash && <span key={flash.at} className="spent">−${flash.spent.toLocaleString()}</span>}
+          </div>
         </header>
-        <div className="buy-grid">
-          {BUYABLE.map((id) => {
-            const def = WEAPONS[id];
-            const owned = hud.weapon === id;
-            const affordable = def.price <= hud.money;
-            return (
-              <button
-                key={id}
-                className={`buy-card ${!affordable ? 'locked' : ''} ${owned ? 'owned' : ''}`}
-                disabled={!affordable || owned}
-                onClick={() => getGame()?.buyWeapon(id)}
-              >
-                <span className="buy-name">{def.name}</span>
-                <span className="buy-slot">{def.slot.toUpperCase()}</span>
-                <div className="buy-stats">
-                  <div className="stat-bar"><span>DMG</span><div><i style={{ width: `${Math.min(100, def.damage)}%` }} /></div></div>
-                  <div className="stat-bar"><span>ROF</span><div><i style={{ width: `${Math.min(100, def.fireRateRPM / 9)}%` }} /></div></div>
+
+        <div className="buy-body">
+          <div className="buy-list">
+            {sections.map(({ slot, ids }) => (
+              <section key={slot} aria-label={SLOT_LABEL[slot]}>
+                <h3 className="buy-section">{SLOT_LABEL[slot]}</h3>
+                <div className="buy-grid">
+                  {ids.map((id) => {
+                    const w = WEAPONS[id];
+                    const isOwned = hud.owned.includes(id);
+                    const affordable = w.price <= hud.money;
+                    return (
+                      <button
+                        key={id}
+                        className={[
+                          'buy-card',
+                          !affordable && !isOwned ? 'locked' : '',
+                          isOwned ? 'owned' : '',
+                          selected === id ? 'selected' : '',
+                          flash?.id === id ? 'bought' : '',
+                        ].join(' ')}
+                        aria-disabled={!affordable || isOwned}
+                        aria-label={`${w.name}, ${isOwned ? 'owned' : `$${w.price}`}`}
+                        onClick={() => buy(id)}
+                        onMouseEnter={() => setSelected(id)}
+                        onFocus={() => setSelected(id)}
+                      >
+                        <kbd>{BUYABLE.indexOf(id) + 1}</kbd>
+                        <WeaponArt id={id} />
+                        <span className="buy-name">{w.name}</span>
+                        <span className="buy-price">
+                          {isOwned ? (hud.weapon === id ? 'EQUIPPED' : 'OWNED') : `$ ${w.price.toLocaleString()}`}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-                <span className="buy-price">{owned ? 'EQUIPPED' : `$ ${def.price.toLocaleString()}`}</span>
-              </button>
-            );
-          })}
+              </section>
+            ))}
+          </div>
+
+          <aside className="buy-detail" aria-label={`${def.name} details`} aria-live="polite">
+            <div className="detail-art"><WeaponArt id={selected} /></div>
+            <div className="detail-head">
+              <div>
+                <span className="detail-slot">{SLOT_LABEL[def.slot]}</span>
+                <h3 className="detail-name">{def.name}</h3>
+              </div>
+              <span className="detail-price">${def.price.toLocaleString()}</span>
+            </div>
+            <p className="detail-blurb">{WEAPON_BLURB[selected]}</p>
+
+            <ul className="stat-rows">
+              {rows.map((r, i) => {
+                const h = heldRows?.[i];
+                const delta = h ? r.value - h.value : 0;
+                return (
+                  <li key={r.key}>
+                    <span className="stat-label">{r.label}</span>
+                    <span className="stat-track">
+                      <i style={{ transform: `scaleX(${r.value})` }} />
+                      {h && <b style={{ left: `${h.value * 100}%` }} title={`${held!.name}: ${h.display}`} />}
+                    </span>
+                    <span className="stat-val">{r.display}</span>
+                    <span className={`stat-delta ${delta > 0.02 ? 'up' : delta < -0.02 ? 'down' : ''}`}>
+                      {h ? (delta > 0.02 ? '▲' : delta < -0.02 ? '▼' : '=') : ''}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+            {held && <p className="compare-note"><i /> {held.name} (held)</p>}
+
+            <div className="kill-facts">
+              <div><b>{shotsToKill(def, 'chest')}</b><span>BODY SHOTS TO KILL</span></div>
+              <div><b>{shotsToKill(def, 'head')}</b><span>HEADSHOT{shotsToKill(def, 'head') === 1 ? '' : 'S'} TO KILL</span></div>
+              <div><b>{def.reloadTime.toFixed(1)}s</b><span>RELOAD</span></div>
+            </div>
+
+            <div className={`detail-action ${owned ? 'is-owned' : short > 0 ? 'is-short' : 'is-ready'}`}>
+              {owned ? (
+                <><Icon name="check" size={16} /> {hud.weapon === selected ? 'EQUIPPED' : 'IN YOUR LOADOUT'}</>
+              ) : short > 0 ? (
+                <><Icon name="lock" size={16} /> NEED ${short.toLocaleString()} MORE</>
+              ) : (
+                <>CLICK OR PRESS <kbd>{BUYABLE.indexOf(selected) + 1}</kbd> TO BUY{held ? ` · REPLACES ${held.name.toUpperCase()}, NO REFUND` : ''}</>
+              )}
+            </div>
+          </aside>
         </div>
+
         <footer className="panel-foot">
-          <span>Freeze time: {Math.ceil(hud.timer)}s</span>
+          <span className="buy-keys"><kbd>1–5</kbd> buy <kbd>↑↓</kbd> browse <kbd>Enter</kbd> ready</span>
           <button className="btn btn-primary" onClick={() => getGame()?.closeBuyMenu()}>READY (B)</button>
         </footer>
       </div>

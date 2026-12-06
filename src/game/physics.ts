@@ -8,6 +8,7 @@ const tmpBox = new THREE.Box3();
 const tmpSeg = new THREE.Line3();
 const tmpVec = new THREE.Vector3();
 const tmpVec2 = new THREE.Vector3();
+const DOWN = new THREE.Vector3(0, -1, 0);
 
 export class PhysicsWorld {
   collider: THREE.Mesh;
@@ -17,7 +18,7 @@ export class PhysicsWorld {
     const gen = new StaticGeometryGenerator(staticMeshes);
     gen.attributes = ['position'];
     const merged = gen.generate();
-    (merged as any).boundsTree = new MeshBVH(merged);
+    merged.boundsTree = new MeshBVH(merged);
     this.collider = new THREE.Mesh(merged);
     this.collider.visible = false;
     this.raycaster.firstHitOnly = true;
@@ -34,7 +35,7 @@ export class PhysicsWorld {
    * more times against the corrected position converges on a clean solve.
    */
   collideCapsule(pos: THREE.Vector3, radius: number, height: number): { grounded: boolean; normal: THREE.Vector3 | null } {
-    const bvh: MeshBVH = (this.collider.geometry as any).boundsTree;
+    const bvh = this.collider.geometry.boundsTree!;
     let grounded = false;
     let normal: THREE.Vector3 | null = null;
 
@@ -81,6 +82,26 @@ export class PhysicsWorld {
     return { grounded, normal };
   }
 
+  /** True if a capsule at `pos` penetrates world geometry by more than `eps` (non-mutating). */
+  overlapsCapsule(pos: THREE.Vector3, radius: number, height: number, eps = 0.02): boolean {
+    const bvh = this.collider.geometry.boundsTree!;
+    const seg = new THREE.Line3(
+      new THREE.Vector3(pos.x, pos.y + radius, pos.z),
+      new THREE.Vector3(pos.x, pos.y + height - radius, pos.z),
+    );
+    const box = new THREE.Box3().makeEmpty();
+    box.expandByPoint(seg.start);
+    box.expandByPoint(seg.end);
+    box.min.addScalar(-radius);
+    box.max.addScalar(radius);
+    const tp = new THREE.Vector3();
+    const cp = new THREE.Vector3();
+    return bvh.shapecast({
+      intersectsBounds: (b) => b.intersectsBox(box),
+      intersectsTriangle: (tri) => tri.closestPointToSegment(seg, tp, cp) < radius - eps,
+    });
+  }
+
   /** Distance to first static hit along a ray, Infinity if none within range. */
   raycastDistance(origin: THREE.Vector3, dir: THREE.Vector3, far: number): number {
     this.raycaster.set(origin, dir);
@@ -95,6 +116,18 @@ export class PhysicsWorld {
     this.raycaster.far = far;
     const hits = this.raycaster.intersectObject(this.collider, false);
     return hits.length > 0 ? hits[0] : null;
+  }
+
+  /**
+   * Height of the walkable surface under (x, z), probing from `above` metres over `y` down to `below`
+   * metres under it. Lets bots follow ramps and floors without per-bot gravity. null if nothing is hit.
+   */
+  groundHeight(x: number, y: number, z: number, above = 1, below = 6): number | null {
+    const origin = tmpVec.set(x, y + above, z);
+    this.raycaster.set(origin, DOWN);
+    this.raycaster.far = above + below;
+    const hits = this.raycaster.intersectObject(this.collider, false);
+    return hits.length > 0 ? origin.y - hits[0].distance : null;
   }
 
   /** Line of sight between two points (eye positions). */

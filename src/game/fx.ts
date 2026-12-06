@@ -161,4 +161,24 @@ export class FxManager {
       if (this.muzzleTimer <= 0) this.muzzleLight.intensity = 0;
     }
   }
+
+  /** Hide all bullet decals (call on round/match reset). */
+  clearDecals() {
+    for (const d of this.decals) d.visible = false;
+    this.decalIdx = 0;
+  }
+
+  dispose() {
+    this.scene.remove(this.points, this.muzzleLight);
+    this.points.geometry.dispose();
+    (this.points.material as THREE.Material).dispose();
+    for (const t of this.tracers) {
+      this.scene.remove(t.line);
+      t.line.geometry.dispose();
+      (t.line.material as THREE.Material).dispose();
+    }
+    for (const d of this.decals) this.scene.remove(d);
+    this.decals[0]?.geometry.dispose();
+    (this.decals[0]?.material as THREE.Material | undefined)?.dispose();
+  }
 }

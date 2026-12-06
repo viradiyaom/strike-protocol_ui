@@ -14,7 +14,16 @@ export class Input {
   mouseDX = 0;
   mouseDY = 0;
   firing = false;
-  enabled = false; // only while pointer-locked gameplay
+  private _enabled = false;
+  /** True only while pointer-locked gameplay. Disabling releases held fire. */
+  get enabled() { return this._enabled; }
+  set enabled(v: boolean) {
+    if (this._enabled && !v && this.firing) {
+      this.firing = false;
+      this.cb.onFireUp();
+    }
+    this._enabled = v;
+  }
 
   constructor(private cb: InputCallbacks) {}
 
@@ -25,6 +34,7 @@ export class Input {
     window.addEventListener('mouseup', this.onMouseUp);
     window.addEventListener('mousemove', this.onMouseMove);
     window.addEventListener('blur', this.onBlur);
+    document.addEventListener('visibilitychange', this.onVisibility);
   }
 
   detach(el: HTMLElement) {
@@ -34,6 +44,7 @@ export class Input {
     window.removeEventListener('mouseup', this.onMouseUp);
     window.removeEventListener('mousemove', this.onMouseMove);
     window.removeEventListener('blur', this.onBlur);
+    document.removeEventListener('visibilitychange', this.onVisibility);
   }
 
   consumeMouse(): { dx: number; dy: number } {
@@ -58,6 +69,9 @@ export class Input {
       case 'Digit3': this.cb.onSlot(3); break;
       case 'KeyQ': this.cb.onQuickSwitch(); break;
       case 'KeyB': this.cb.onBuyToggle(); break;
+      case 'Space':
+        e.preventDefault();
+        break;
       case 'Tab':
         e.preventDefault();
         this.cb.onScoreboard(true);
@@ -66,6 +80,8 @@ export class Input {
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
+    // macOS swallows the keyup of other keys while Cmd is held; avoid stuck movement
+    if (e.code === 'MetaLeft' || e.code === 'MetaRight') this.keys.clear();
     this.keys.delete(e.code);
     if (e.code === 'Tab') this.cb.onScoreboard(false);
   };
@@ -88,7 +104,12 @@ export class Input {
 
   private onBlur = () => {
     this.keys.clear();
-    this.firing = false;
+    if (this.firing) { this.firing = false; this.cb.onFireUp(); }
+    this.cb.onScoreboard(false);
+  };
+
+  private onVisibility = () => {
+    if (document.hidden) this.onBlur();
   };
 
   get forward() { return this.keys.has('KeyW'); }

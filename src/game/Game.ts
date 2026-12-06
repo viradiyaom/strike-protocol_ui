@@ -11,11 +11,12 @@ import { Bot, BOT_NAMES, type BotContext, type Combatant } from './bots';
 import { ViewModel } from './viewmodel';
 import { FxManager } from './fx';
 import { Match, type MatchEvent } from './round';
-import { roundEndMoney, KILL_REWARD, clampMoney } from './economy';
+import { roundEndMoney, KILL_REWARD, START_MONEY, clampMoney } from './economy';
 import { audio } from './audio';
 import { store } from '../state/store';
 import type { HudState } from '../state/store';
-import { loadStats, pushMatchRecord, saveStats } from '../persist';
+import { loadStats, pushMatchRecord, saveStats, type Settings } from '../persist';
+import { QUALITY_PRESETS, type Quality } from './quality';
 
 const FIXED_DT = 1 / 60;
 const PLANT_TIME = 3.25;
@@ -32,6 +33,7 @@ export class Game {
   private viewModel: ViewModel;
   private fx: FxManager;
   private raycaster = new THREE.Raycaster();
+  private sun: THREE.DirectionalLight;
 
   player = new Player();
   bots: Bot[] = [];
@@ -48,8 +50,11 @@ export class Game {
   private footTimer = 0;
   private viewKick = 0;
   private baseFov = 75;
+  private quality: Quality | null = null;
+  private unsubscribeSettings: () => void;
   private expectUnlock = false;
   private rafId = 0;
+  private bannerTimer = 0;
 
   private currentMode: ModeId = 'elim5v5';
   private bombPlanted = false;
@@ -59,6 +64,7 @@ export class Game {
   private bombCarrier: Bot | null = null;
   private plantProgress = 0;
   private defuseProgress = 0;
+  private botDefusing = false;
   private bombMesh: THREE.Mesh;
   private bombGlow: THREE.PointLight;
 
@@ -73,13 +79,14 @@ export class Game {
     this.camera = new THREE.PerspectiveCamera(75, 1, 0.05, 300);
     this.scene.add(this.camera);
 
-    setupLighting(this.scene);
+    this.sun = setupLighting(this.scene);
     const built = buildMap();
     this.scene.add(built.group);
     // matrixWorld is only baked in on render/explicit update — force it now so the
     // merged collider is built from each mesh's real placed position, not identity.
     built.group.updateMatrixWorld(true);
     this.physics = new PhysicsWorld(built.staticMeshes);
+    this.botContext = this.createBotContext();
     this.fx = new FxManager(this.scene);
     this.viewModel = new ViewModel(this.camera);
 
@@ -112,14 +119,40 @@ export class Game {
     document.addEventListener('pointerlockchange', this.onLockChange);
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     this.onResize();
+
+    // settings take effect immediately, wherever they were changed (menu, pause screen)
+    this.applySettings(store.getState().settings);
+    this.unsubscribeSettings = store.subscribe((st, prev) => {
+      if (st.settings !== prev.settings) this.applySettings(st.settings);
+    });
+  }
+
+  /** Apply the settings that touch the engine: field of view, volume and graphics quality. */
+  applySettings(s: Settings) {
+    this.baseFov = s.fov;
+    audio.setVolume(s.volume);
+    if (s.quality !== this.quality) {
+      this.quality = s.quality;
+      const q = QUALITY_PRESETS[s.quality];
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, q.pixelRatio));
+      this.sun.castShadow = q.shadows;
+      if (this.sun.shadow.mapSize.x !== q.shadowSize) {
+        this.sun.shadow.mapSize.set(q.shadowSize, q.shadowSize);
+        this.sun.shadow.map?.dispose();
+        this.sun.shadow.map = null;
+      }
+      this.onResize();
+    }
   }
 
   dispose() {
+    this.unsubscribeSettings();
     this.running = false;
     cancelAnimationFrame(this.rafId);
     this.input.detach(this.canvas);
     window.removeEventListener('resize', this.onResize);
     document.removeEventListener('pointerlockchange', this.onLockChange);
+    this.fx.dispose();
     this.renderer.dispose();
   }
 
@@ -143,7 +176,7 @@ export class Game {
     }
 
     this.player = new Player();
-    this.player.money = 800;
+    this.player.money = START_MONEY;
     this.match = new Match();
     store.getState().setMatchResult(null);
     store.getState().setBanner('');
@@ -153,6 +186,7 @@ export class Game {
   }
 
   private setupRound() {
+    this.fx.clearDecals();
     // spawns
     const shuffledCT = [...this.ctSpawns].sort(() => Math.random() - 0.5);
     const shuffledT = [...this.tSpawns].sort(() => Math.random() - 0.5);
@@ -169,12 +203,14 @@ export class Game {
     this.bombPlanted = false;
     this.plantProgress = 0;
     this.defuseProgress = 0;
+    this.botDefusing = false;
     this.bombTimer = 0;
     this.bombSite = null;
     this.bombMesh.visible = false;
     this.bombGlow.intensity = 0;
     this.bombCarrier = null;
     this.botContext.bombSiteGoal = null;
+    this.botContext.bombGoal = null;
     if (this.currentMode === 'bombDefuse') {
       const tBots = this.bots.filter((b) => b.team === 'T');
       if (tBots.length > 0) {
@@ -197,20 +233,19 @@ export class Game {
     for (const ev of events) {
       switch (ev.type) {
         case 'roundStart':
-          st.setBanner(`ROUND ${ev.round}`);
-          setTimeout(() => store.getState().setBanner(''), 1800);
+          this.flashBanner(`ROUND ${ev.round}`, 1800);
           this.setupRound();
           break;
         case 'live':
           this.frozen = false;
           st.setBuyOpen(false);
           this.lock();
-          st.setBanner('GO GO GO');
-          setTimeout(() => store.getState().setBanner(''), 1200);
+          this.flashBanner('GO GO GO', 1200);
           break;
         case 'roundEnd': {
           const playerWon = ev.winner === this.player.team;
           const reasonTxt = ev.reason === 'bombExplode' ? ' · BOMB DETONATED' : ev.reason === 'bombDefuse' ? ' · BOMB DEFUSED' : '';
+          clearTimeout(this.bannerTimer);
           st.setBanner((ev.winner === 'CT' ? 'COUNTER-TERRORISTS WIN' : 'TERRORISTS WIN') + reasonTxt);
           if (playerWon) audio.roundWin(); else audio.roundLose();
           // team money
@@ -266,13 +301,23 @@ export class Game {
     }
   }
 
+  private flashBanner(text: string, ms: number) {
+    clearTimeout(this.bannerTimer);
+    store.getState().setBanner(text);
+    this.bannerTimer = window.setTimeout(() => store.getState().setBanner(''), ms);
+  }
+
   quitToMenu() {
+    clearTimeout(this.bannerTimer);
     this.running = false;
     cancelAnimationFrame(this.rafId);
     this.match = null;
     const st = store.getState();
     st.setPaused(false);
     st.setBuyOpen(false);
+    st.setScoreboardOpen(false);
+    st.setBanner('');
+    store.setState({ killFeed: [], scoreRows: [] });
     st.setMatchResult(null);
     st.setScreen('menu');
   }
@@ -379,7 +424,7 @@ export class Game {
     const w = p.current;
     if (!fromClick && !w.def.auto) return;
     if (!p.canFire()) {
-      if (fromClick && w.def.slot !== 'melee' && w.mag <= 0 && p.reloadTimer <= 0) this.reload();
+      if (w.def.slot !== 'melee' && w.mag <= 0 && p.reloadTimer <= 0) this.reload();
       return;
     }
     p.onFired();
@@ -418,6 +463,11 @@ export class Game {
       const hit = hits[0];
       const bot = hit.object.userData.bot as Bot;
       const region = hit.object.userData.region as HitRegion;
+      if (bot.team === p.team) {
+        // friendly fire is off: teammates absorb the bullet without damage
+        if (w.def.id !== 'knife') this.fx.tracer(muzzle, hit.point);
+        return;
+      }
       const dmg = computeDamage(w.def, region, hit.distance);
       if (w.def.id !== 'knife') this.fx.tracer(muzzle, hit.point);
       this.fx.blood(hit.point, dir);
@@ -460,49 +510,54 @@ export class Game {
     return [this.player, ...this.bots];
   }
 
-  private botContext: BotContext = {
-    physics: null as unknown as PhysicsWorld, // set in constructor epilogue below
-    nav: null as unknown as never,
-    frozen: true,
-    bombSiteGoal: null,
-    enemiesOf: (team: Team) => this.combatants().filter((c) => c.team !== team),
-    dealDamage: (target, dmg, region, shooter) => {
-      if (target instanceof Bot) {
-        const dir = target.bodyPos().sub(shooter.bodyPos()).normalize();
-        const killed = target.takeDamage(dmg, dir, this.botContext);
-        if (killed) this.onKill(shooter, target, shooter.weapon.id, region === 'head');
-        return killed;
-      }
-      // player hit
-      const p = this.player;
-      if (!p.alive) return false;
-      p.hp -= dmg;
-      audio.hurt();
-      store.setState({ damagedAt: performance.now() });
-      if (p.hp <= 0) {
-        p.hp = 0;
-        p.onDeath();
-        this.viewModel.setVisible(false);
-        store.getState().setHud({ dead: true, scoped: false });
-        this.onKill(shooter, p, shooter.weapon.id, region === 'head');
-        return true;
-      }
-      this.syncHud();
-      return false;
-    },
-    onShot: (pos, weapon) => {
-      const { pan, dist } = this.panDist(pos);
-      audio.shot(weapon, pan, dist);
-      this.fx.muzzleFlash(pos);
-    },
-    onFootstep: (pos) => {
-      const { pan, dist } = this.panDist(pos);
-      if (dist < 25) audio.footstep(pan, dist);
-    },
-    tracer: (a, b) => this.fx.tracer(a, b),
-    impact: (p, n) => this.fx.impact(p, n),
-    blood: (p, d) => this.fx.blood(p, d),
-  };
+  private botContext: BotContext;
+
+  private createBotContext(): BotContext {
+    return {
+      physics: this.physics,
+      nav: this.nav,
+      frozen: true,
+      bombSiteGoal: null,
+      bombGoal: null,
+      enemiesOf: (team: Team) => this.combatants().filter((c) => c.team !== team),
+      dealDamage: (target, dmg, region, shooter) => {
+        if (target instanceof Bot) {
+          const dir = target.bodyPos().sub(shooter.bodyPos()).normalize();
+          const killed = target.takeDamage(dmg, dir, this.botContext);
+          if (killed) this.onKill(shooter, target, shooter.weapon.id, region === 'head');
+          return killed;
+        }
+        // player hit
+        const p = this.player;
+        if (!p.alive) return false;
+        p.hp -= dmg;
+        audio.hurt();
+        store.setState({ damagedAt: performance.now() });
+        if (p.hp <= 0) {
+          p.hp = 0;
+          p.onDeath();
+          this.viewModel.setVisible(false);
+          store.getState().setHud({ dead: true, scoped: false });
+          this.onKill(shooter, p, shooter.weapon.id, region === 'head');
+          return true;
+        }
+        this.syncHud();
+        return false;
+      },
+      onShot: (pos, weapon) => {
+        const { pan, dist } = this.panDist(pos);
+        audio.shot(weapon, pan, dist);
+        this.fx.muzzleFlash(pos);
+      },
+      onFootstep: (pos) => {
+        const { pan, dist } = this.panDist(pos);
+        if (dist < 25) audio.footstep(pan, dist);
+      },
+      tracer: (a, b) => this.fx.tracer(a, b),
+      impact: (p, n) => this.fx.impact(p, n),
+      blood: (p, d) => this.fx.blood(p, d),
+    };
+  }
 
   private panDist(pos: THREE.Vector3): { pan: number; dist: number } {
     const p = this.player.eyePos();
@@ -546,7 +601,8 @@ export class Game {
 
     // look
     const { dx, dy } = this.input.consumeMouse();
-    p.applyLook(dx, dy, store.getState().settings.sensitivity);
+    const settings = store.getState().settings;
+    p.applyLook(dx, settings.invertY ? -dy : dy, settings.sensitivity);
 
     // movement
     p.updateMovement(dt, this.input, this.physics, this.frozen);
@@ -567,8 +623,6 @@ export class Game {
 
     // bots
     this.botContext.frozen = this.frozen;
-    this.botContext.physics = this.physics;
-    this.botContext.nav = this.nav;
     for (const b of this.bots) b.update(dt, this.botContext);
 
     // bomb (bomb-defuse mode only)
@@ -603,6 +657,7 @@ export class Game {
         if (this.bombCarrier) this.bombCarrier.hasBomb = true;
         this.plantProgress = 0;
       }
+      if (!this.bombCarrier) this.plantProgress = 0;
       if (this.bombCarrier && this.bombCarrier.alive) {
         const site = siteAt(this.bombCarrier.pos.x, this.bombCarrier.pos.z);
         if (site && this.bombCarrier.state !== 'engage') {
@@ -623,7 +678,12 @@ export class Game {
 
     const p = this.player;
     const nearBomb = p.alive && p.pos.distanceTo(this.bombPos) < DEFUSE_RANGE;
-    if (nearBomb && this.input.defuse) {
+    // one defuse progress bar: player (holding E) or any CT bot at the bomb; defusers don't stack
+    const botDefusing = this.bots.some(
+      (b) => b.team === 'CT' && b.alive && b.defusing && b.pos.distanceTo(this.bombPos) < DEFUSE_RANGE,
+    );
+    this.botDefusing = botDefusing;
+    if ((nearBomb && this.input.defuse) || botDefusing) {
       const before = this.defuseProgress;
       this.defuseProgress += dt;
       if (Math.floor(this.defuseProgress * 2) !== Math.floor(before * 2)) audio.defuseTick();
@@ -644,17 +704,19 @@ export class Game {
     this.defuseProgress = 0;
     this.bombPos.set(pos.x, 0.12, pos.z);
     this.bombTimer = BOMB_FUSE;
+    this.botContext.bombGoal = { x: pos.x, z: pos.z };
     this.bombMesh.position.copy(this.bombPos);
     this.bombMesh.visible = true;
     this.bombGlow.position.copy(this.bombPos).setY(0.4);
     this.bombGlow.intensity = 0.8;
     audio.bombPlanted();
-    store.getState().setBanner(`BOMB PLANTED — SITE ${site}`);
-    setTimeout(() => store.getState().setBanner(''), 2000);
+    this.flashBanner(`BOMB PLANTED — SITE ${site}`, 2000);
   }
 
   private defuseBomb() {
     this.bombPlanted = false;
+    this.botContext.bombGoal = null;
+    this.botDefusing = false;
     this.bombMesh.visible = false;
     this.bombGlow.intensity = 0;
     audio.bombDefused();
@@ -664,6 +726,8 @@ export class Game {
 
   private explodeBomb() {
     this.bombPlanted = false;
+    this.botContext.bombGoal = null;
+    this.botDefusing = false;
     this.bombMesh.visible = false;
     this.bombGlow.intensity = 0;
     audio.bombExploded();
@@ -685,13 +749,14 @@ export class Game {
 
     const canDefuse = this.bombPlanted && p.alive && p.pos.distanceTo(this.bombPos) < DEFUSE_RANGE;
     let bombPhase: HudState['bombPhase'] = 'none';
-    if (this.bombPlanted) bombPhase = canDefuse && this.input.defuse ? 'defusing' : 'planted';
+    if (this.bombPlanted) bombPhase = (canDefuse && this.input.defuse) || this.botDefusing ? 'defusing' : 'planted';
     else if (this.plantProgress > 0) bombPhase = 'planting';
 
     store.getState().setHud({
       hp: Math.max(0, Math.ceil(p.hp)),
       money: p.money,
       weapon: w.def.id,
+      owned: [p.slots.primary?.def.id, p.slots.secondary?.def.id].filter((id): id is WeaponId => !!id),
       weaponName: w.def.name,
       mag: Number.isFinite(w.mag) ? w.mag : -1,
       reserve: Number.isFinite(w.reserve) ? w.reserve : -1,
@@ -745,6 +810,10 @@ export class Game {
     const targetFov = p.scoped ? 20 : this.baseFov;
     this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 14);
     this.camera.updateProjectionMatrix();
+
+    // keep the shadow frustum centred on the player now that the map is bigger than it
+    this.sun.target.position.set(p.pos.x, 0, p.pos.z);
+    this.sun.position.set(p.pos.x + 35, 60, p.pos.z - 25);
 
     this.viewModel.setVisible(p.alive && !p.scoped);
     const speedFrac = Math.min(1, p.moveSpeed() / 5);

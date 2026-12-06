@@ -16,7 +16,9 @@ class AudioEngine {
       this.ctx = new AudioContext();
       this.master = this.ctx.createGain();
       this.master.gain.value = this.volume;
-      this.master.connect(this.ctx.destination);
+      // limiter so a burst of simultaneous bot shots cannot clip the output
+      const comp = this.ctx.createDynamicsCompressor();
+      this.master.connect(comp).connect(this.ctx.destination);
       const len = this.ctx.sampleRate * 1;
       this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const d = this.noiseBuf.getChannelData(0);
@@ -27,8 +29,9 @@ class AudioEngine {
   }
 
   setVolume(v: number) {
-    this.volume = v;
-    if (this.master) this.master.gain.value = v;
+    if (!Number.isFinite(v)) return;
+    this.volume = Math.max(0, Math.min(1, v));
+    if (this.master) this.master.gain.value = this.volume;
   }
 
   /** pan -1..1, dist in meters (0 = local player) */
@@ -36,9 +39,9 @@ class AudioEngine {
     const ctx = this.ensure();
     if (!ctx || !this.master) return null;
     const g = ctx.createGain();
-    g.gain.value = Math.min(1, 12 / Math.max(1, dist));
+    g.gain.value = Number.isFinite(dist) ? Math.min(1, 12 / Math.max(1, dist)) : 0;
     const p = ctx.createStereoPanner();
-    p.pan.value = Math.max(-1, Math.min(1, pan));
+    p.pan.value = Number.isFinite(pan) ? Math.max(-1, Math.min(1, pan)) : 0;
     g.connect(p).connect(this.master);
     return g;
   }

@@ -1,7 +1,11 @@
 import { chromium } from 'playwright';
+import { mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-const BASE = 'http://localhost:4173';
-const OUT = process.env.OUT_DIR;
+const BASE = process.env.BASE || 'http://localhost:4173';
+const OUT = process.env.OUT_DIR || join(tmpdir(), 'strike-shots'); // never write screenshots into the repo
+mkdirSync(OUT, { recursive: true });
 
 const errors = [];
 const browser = await chromium.launch({ channel: 'chrome' }).catch(() => chromium.launch());

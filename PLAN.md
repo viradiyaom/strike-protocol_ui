@@ -37,7 +37,7 @@ Vite + TypeScript + plain Three.js (game core) + three-mesh-bvh (collision/hitsc
 - Round FSM: BUY(freeze) → LIVE → ROUND_END → next; first to 8 wins match
 - Economy: $800 start, $300/kill, win $3250, loss bonus 1400+500×streak (cap 3400)
 - Survivors keep guns; dead respawn next round with pistol + purchases
-- Modes: 5v5 elimination, solo-vs-squad (1v5). Bomb defuse = v2 stub in mode select
+- Modes: 5v5 elimination, solo-vs-squad (1v5). Bomb defuse: originally a v2 stub, now implemented (see README)
 
 ### Phase 6 — UI (CS2 tactical minimal)
 - Main menu, mode select, settings (sensitivity, volume, FOV), buy menu (B / auto in buy phase)
